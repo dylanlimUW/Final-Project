@@ -1,0 +1,476 @@
+---
+title: "Playing Together: Friendships, Game Libraries, and Bridge Games on Steam"
+subtitle: "A Network Analysis of Steam Users' Game Libraries"
+author:
+  - "Dylan Lim"
+  - "Taiko Ibuki"
+date: "December 11, 2026"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: false
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r knitr-setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 9, fig.height = 7)
+```
+
+## Background: what network are we analyzing?
+
+Steam is the largest digital video game distribution platforms built. Users buy and play video games and software on it, and they also use it as a **social platform**: A large part of Steam's audience is there for the social and community aspect the platform provides. Adding friends, Streaming to friends, private messages, online community pages, and an open workshop for creators to add content into their favorite games. 
+
+We look at two connected layers of that network:
+
+1. **Friendships between users**: a one-mode network (user to user).
+2. **Game ownership**: a two-mode, network (user to game).
+
+Putting the two layers together lets us ask whether Steam's social structure matches what people own and play.
+
+## Objectives
+
+Our goal is to explore how friendships relate to gaming preferences on Steam. Our main focus is whether users own games similar to those of the people they have added as friends, and which games bring players from different communities together. Our goal for this assignment is to practice what we learned this quarter in network analysis on a real world data set, spending time with data aggregation, one and two mode networks and some scientific analysis. 
+
+## Research questions
+
+* **RQ1, homophily:** Do Steam friends own more similar game libraries than pairs of users in a random version of the network?
+* **RQ2, structure:** What does the friendship network look like? How dense, clustered and centralized is it, and does it split into communities with distinct gaming tastes?
+* **RQ3, bridge games:** Which games are shared by friends in different communities (bridge games), and which games are shared mainly inside a single community (community-defining games)?
+
+# Setup
+Our first step was to download and aggregate the data, we did that on another document in the github.
+
+## Packages
+Only going to be using igraph, RColorBrewer for colors and ggraph for better labels.
+
+```{r packages}
+library(igraph)
+library(RColorBrewer)
+library(ggraph)         # used for labels
+set.seed(2026)
+options(scipen = 999)   # print numbers correctly
+```
+
+## Data source and description
+
+**Source:** the Steam Game Recommender public data files, published on Hugging Face in 2024 by a group of Vanderbilt University students as part of a class project: <https://huggingface.co/datasets/steamgamerecommender/data_files_public>
+
+**How the data were collected:** the authors used the official Steam Web API. They sampled random Steam IDs until they found a public profile, collected that user's games and friend list, added the friends to a breadth-first-search (BFS) queue, and repeated the process until a set number of users had been collected. This is a **snowball sample**. The dataset contains four snowballs (about 80,000 users in total). User IDs are anonymized.
+
+We use the first snowball (20,000 users). The dataset stores each user's friends and games, and each game's details, only once across the four snowballs. The first snowball therefore has complete records for all of its users, while game names and genres are spread across all four folders. Our separate cleaning document downloaded the raw files, kept only friendships where both users were sampled, dropped games with fewer than 5 owners, and saved four clean files:
+
+| File | One row is | Columns |
+|---|---|---|
+| `users.csv` | a sampled user | `user_id`, `n_friends`, `n_games`, `total_hours` |
+| `friendships.csv` | a friendship between two sampled users | `user_a`, `user_b` |
+| `ownership.csv` | a user owning a game | `user_id`, `game_id`, `minutes`, `hours` |
+| `games.csv` | a game | `game_id`, `name`, `genre` |
+
+**Our networks:**
+
+* **Friendship network (one-mode).** Vertices are sampled users; edges are friendships. Both people must accept a Steam friendship, so ties are undirected.
+* **Ownership network (two-mode).** Vertices are users and games; an edge means the user owns the game.
+* **Game co-ownership network (bipartite projection).** Vertices are the 60 most-owned games; an edge links two games owned by the same users.
+
+## Reading the data
+
+```{r read-data}
+users       <- read.csv("data/clean/users.csv", as.is = TRUE)
+friendships <- read.csv("data/clean/friendships.csv", as.is = TRUE)
+ownership   <- read.csv("data/clean/ownership.csv", as.is = TRUE)
+games       <- read.csv("data/clean/games.csv", as.is = TRUE, encoding = "UTF-8")
+games$name  <- gsub("™|®", "", games$name)   # remove trademark symbols
+
+head(users)
+head(friendships)
+nrow(ownership)
+nrow(games)
+```
+
+## Building the friendship network
+
+The friendship network is built from the edgelist friendships and the node list users. Passing users as vertices attaches each user's n_friends, n_games and total_hours as attributes.
+
+```{r build-network}
+g <- graph_from_data_frame(friendships, directed = FALSE, vertices = users)
+vcount(g)   # users
+ecount(g)   # friendships
+```
+
+# Network Plots
+
+## Degree distribution
+
+Before plotting the network, we check how friendships are spread across users with degree. Online social networks are usually most users have a few friends, and a few hubs have very many. We are using log scales on both axes make this easier to see.
+
+```{r plot-degree, fig.height = 5.5}
+dd <- degree_distribution(g)
+k  <- 0:(length(dd) - 1)          # degree values matching each entry of dd
+
+plot(k[dd > 0 & k > 0], dd[dd > 0 & k > 0], log = "xy", pch = 19, col = "steelblue",
+     xlab = "Number of friends in the sample (degree, log scale)",
+     ylab = "Share of users (log scale)",
+     main = "Most users have a few friends; a few hubs have many")
+```
+
+Snowball sampling reaches hubs early, so the hubs here may be over-represented compared with Steam as a whole.
+Each point represents one degree value, how many users have exactly that many friends. We see a downwards slope since many users have 1-3 friends and very few have more than 100. The median user has 2 friends in the sample, and the most connected user has 375. Issues we may see here are that hubs are seen early in the sampling may over represent hubs rather than Steam.
+
+## Friend communities
+
+The full network has 20000 users, too many to draw one by one. We first find communities with the Louvain algorithm, which groups users who are much more connected to each other than to the rest of the network. Then we draw the 12 largest communities as single circles, numbered C1–C12 from largest to smallest.
+
+```{r communities}
+lv <- cluster_louvain(g)
+comm_sizes <- sizes(lv)
+top12 <- names(sort(comm_sizes, decreasing = TRUE))[1:12]
+
+V(g)$community <- ifelse(as.character(membership(lv)) %in% top12,
+                         paste0("C", match(as.character(membership(lv)), top12)), "Other")
+users$community <- V(g)$community   # same order as the vertices
+```
+
+To build the community network, we take every friendship whose two users are in different large communities and turn it into a tie between those communities. We then merge repeated ties into one, adding up their weights, so each tie's weight is the number of friendships between two communities.
+
+```{r community-network}
+el <- ends(g, E(g), names = FALSE)                 # both ends of every friendship
+comm_a <- V(g)$community[el[, 1]]
+comm_b <- V(g)$community[el[, 2]]
+between <- comm_a != "Other" & comm_b != "Other" & comm_a != comm_b
+
+groups <- data.frame(name = paste0("C", 1:12), users = as.numeric(comm_sizes[top12]))
+cg <- graph_from_data_frame(data.frame(from = comm_a[between], to = comm_b[between]),
+                            directed = FALSE, vertices = groups)
+E(cg)$weight <- 1
+cg <- simplify(cg, edge.attr.comb = "sum")         # one tie per pair, weight = friendships
+cg <- delete_edges(cg, E(cg)[weight < 3])          # keep pairs with 3+ friendships
+```
+
+Each community also gets a **signature game**: among the games owned by at least a quarter of its members.
+
+```{r signature-games}
+overall  <- table(ownership$game_id) / nrow(users)            # share of all users owning each game
+own_comm <- users$community[match(ownership$user_id, users$user_id)]
+
+groups$game <- NA
+for (i in 1:12) {
+  share <- table(ownership$game_id[own_comm == groups$name[i]]) / groups$users[i]
+  share <- share[share >= 0.25]
+  lift  <- share / overall[names(share)]
+  groups$game[i] <- games$name[games$game_id == names(lift)[which.max(lift)]]
+}
+groups
+```
+
+```{r plot-communities, fig.width = 10, fig.height = 7}
+short_game <- ifelse(nchar(groups$game) > 24, paste0(substr(groups$game, 1, 22), "..."), groups$game)
+comm_cols  <- brewer.pal(12, "Paired")                 # one color per community
+
+# The strongest link
+strongest  <- which.max(E(cg)$weight)
+top_pair   <- ends(cg, E(cg)[strongest])
+is_top     <- seq_len(ecount(cg)) == strongest
+
+lay <- layout_in_circle(cg)
+par(mar = c(1, 1, 3, 1))
+plot(cg, layout = lay, xlim = c(-1.5, 1.5), ylim = c(-1.3, 1.3),
+     vertex.size = 8 + 22 * V(cg)$users / max(V(cg)$users),
+     vertex.color = comm_cols, vertex.frame.color = "white", vertex.label = NA,
+     edge.width = ifelse(is_top, 8, 1 + E(cg)$weight / 30),
+     edge.color = ifelse(is_top, "black", "grey75"),
+     main = "The 12 largest friend communities and how they connect")
+
+text(lay[, 1] * 1.12, lay[, 2] * 1.12,
+     labels = paste0(V(cg)$name, " (", groups$users, " users)\n", short_game),
+     pos = ifelse(lay[, 1] > 0.1, 4, ifelse(lay[, 1] < -0.1, 2, ifelse(lay[, 2] > 0, 3, 1))),
+     cex = 0.8, col = "grey15")
+
+legend("bottomright", bty = "n", cex = 0.8, lwd = 4, col = "black",
+       legend = paste0("Strongest link: ", top_pair[1], "-", top_pair[2], " (",
+                       max(E(cg)$weight), " friendships)"))
+```
+
+Each circle is a community, sized by its number of users;each line counts the friendships between two communities, and thicker means more. The strongest link, highlighted in black, connects C1 and C3 with 160 friendships, but most pairs of communities share few. We can see most friendships stay within a given game. You may have noticed that Lost Ark and Dota 2 appears twice, and Lost Ark in particular has a significantly larger likely hook to be friends, this could either be two large Lost Ark communities or the algorithm split the large community into two. After running this multiple times, Lost Ark sometimes broke into two communities with strong connections with each other and Lost Ark also had a strong connection with RISK: Global Domination.
+
+## A close-up of one friend group and their games
+
+To see both layers at once, we zoom in on one user and their friends, draw a two-mode network of the group and the games at least two members own. a type attribute marks which vertices are games, and layout_as_bipartite() puts the two kinds of vertices in separate columns.
+
+```{r ego-two-mode, fig.width = 9, fig.height = 7}
+deg   <- degree(g)
+focal <- which(deg >= 6 & deg <= 15 & V(g)$n_games >= 10)[1]   # first user with 6-15 friends
+group <- V(g)$name[neighborhood(g, order = 1, nodes = focal)[[1]]]
+
+group_own <- ownership[ownership$user_id %in% group, ]
+counts    <- sort(table(group_own$game_id), decreasing = TRUE)
+shared    <- names(counts[counts >= 2])[1:min(12, sum(counts >= 2))]
+two       <- group_own[group_own$game_id %in% shared, ]
+
+g2 <- graph_from_data_frame(
+  data.frame(from = paste("User", two$user_id),
+             to   = games$name[match(two$game_id, games$game_id)]),
+  directed = FALSE)
+V(g2)$type <- !grepl("^User ", V(g2)$name)          # TRUE = game, FALSE = user
+
+lay <- cbind(as.numeric(V(g2)$type), layout_as_bipartite(g2)[, 1])   # x: users = 0, games = 1
+
+focal_name <- paste("User", V(g)$name[focal])
+e2 <- ends(g2, E(g2))
+focal_tie <- e2[, 1] == focal_name | e2[, 2] == focal_name           # TRUE = a tie of the chosen user
+plot(g2, layout = lay, xlim = c(-1, 2.2), ylim = c(-1.25, 1),
+     vertex.color = ifelse(V(g2)$type, "orange",
+                           ifelse(V(g2)$name == focal_name, "firebrick", "steelblue")),
+     vertex.shape = ifelse(V(g2)$type, "square", "circle"),
+     vertex.size = 7, vertex.frame.color = "white",
+     vertex.label = ifelse(V(g2)$type, V(g2)$name, NA),
+     vertex.label.color = "black", vertex.label.cex = 0.8,
+     vertex.label.dist = 6, vertex.label.degree = 0,
+     edge.color = ifelse(focal_tie, "firebrick", "grey80"),
+     edge.width = ifelse(focal_tie, 2, 1),
+     main = "One friend group and the games they share")
+legend("bottom", ncol = 2, bty = "n", cex = 0.8,
+       pch = c(19, 19, 15, NA), lty = c(NA, NA, NA, 1), lwd = c(NA, NA, NA, 2),
+       col = c("firebrick", "steelblue", "orange", "firebrick"),
+       legend = c("Chosen user", "Their friends", "Game owned by 2+ of them", "Chosen user's games"))
+```
+
+Circles on the left are users and squares on the right are games, each line means this user owns this game. The chosen user and their games are highlighted, so you can see which of their games their friends also own. Games with many lines are common ground for the group. One group is only an example, the research question tests whether this kind of overlap holds.
+
+## Games owned together (bipartite projection)
+
+Next we turn the two-mode ownership network into a game-to-game network, To keep it readable we use the 60 most-owned games on Steam. In the projection, two games are linked when at least one user owns both, and the edge weight counts how many users own both. We turn that count into the Jaccard index. Explaining this easily would be users who own both ÷ users who own either.
+
+```{r game-projection}
+top_ids <- names(sort(table(ownership$game_id), decreasing = TRUE))[1:60]
+top_own <- ownership[ownership$game_id %in% top_ids, ]
+
+two_mode <- graph_from_data_frame(data.frame(from = paste0("u", top_own$user_id),
+                                             to   = paste0("g", top_own$game_id)),
+                                  directed = FALSE)
+V(two_mode)$type <- grepl("^g", V(two_mode)$name)   
+
+gp <- bipartite_projection(two_mode, which = "true")  # the game projection
+owners <- degree(two_mode)[V(gp)$name]                # number of users owning each game
+
+ge <- ends(gp, E(gp))
+E(gp)$jaccard <- E(gp)$weight / (owners[ge[, 1]] + owners[ge[, 2]] - E(gp)$weight)
+
+# Keep each game's 3 strongest links
+keep <- rep(FALSE, ecount(gp))
+for (v in V(gp)$name) {
+  ids <- which(ge[, 1] == v | ge[, 2] == v)
+  keep[ids[order(E(gp)$jaccard[ids], decreasing = TRUE)][1:3]] <- TRUE
+}
+gp <- delete_edges(gp, E(gp)[!keep])
+
+game_row   <- match(sub("^g", "", V(gp)$name), games$game_id)
+V(gp)$label  <- games$name[game_row]
+V(gp)$genre  <- games$genre[game_row]
+V(gp)$owners <- owners
+```
+
+Owners are shown with color in four bands (light to dark blue, and genre with shape. We chose this since it is hard for viewers to distinguish the size of shapes.
+
+```{r plot-games, fig.width = 12, fig.height = 10}
+blues <- brewer.pal(4, "Blues")
+V(gp)$owner_band <- factor(ifelse(V(gp)$owners >= 10000, "10,000+",
+                           ifelse(V(gp)$owners >= 5000,  "5,000-10,000",
+                           ifelse(V(gp)$owners >= 3000,  "3,000-5,000", "Under 3,000"))),
+                           levels = c("Under 3,000", "3,000-5,000", "5,000-10,000", "10,000+"))
+V(gp)$genre_group <- ifelse(V(gp)$genre == "Action", "Action", "Other genres")
+
+set.seed(2026)
+lay <- layout_with_kk(gp, weights = 1.05 - E(gp)$jaccard)  
+
+ggraph(gp, layout = "manual", x = lay[, 1], y = lay[, 2]) +
+  geom_edge_link(aes(edge_width = jaccard), colour = "grey75", show.legend = FALSE) +
+  scale_edge_width(range = c(0.2, 2)) +
+  geom_node_point(aes(fill = owner_band, shape = genre_group), size = 4, colour = "grey30") +
+  geom_node_text(aes(label = label), repel = TRUE, size = 3, family = "sans",
+                 bg.colour = "white", bg.r = 0.15, max.overlaps = Inf) +
+  scale_fill_manual(values = blues, name = "Owners", drop = FALSE) +
+  scale_shape_manual(values = c(Action = 21, `Other genres` = 22), name = "Genre") +
+  guides(fill = guide_legend(override.aes = list(shape = 21, size = 4)),
+         shape = guide_legend(override.aes = list(fill = "grey80", size = 4))) +
+  labs(title = "Which games are owned together?",
+       subtitle = "Top 60 games; each keeps its 3 strongest co-ownership links (Jaccard). Darker = more owners") +
+  theme_graph(base_family = "sans")
+```
+
+Games placed close together have a higher likely hood to be in the same libraries, this would suggest that the clusters have shared taste, and similar genre. We can use older Valve games (Steams parent company) are closely grouped. We use Jaccard index instead of raw counts because counts would just be linked to the most popular free game, since everyone would own it.
+
+# Analysis
+
+## RQ2: Structure of the friendship network
+
+### Whole-network measures
+
+We are going to use measures that we've been using in class to judge whether a number is high or low, we compare the network with a random version of itself using rewire(): the same users with the same number of friends each, but with friendships shuffled.
+
+```{r structure}
+g_random <- rewire(g, keeping_degseq(niter = ecount(g) * 10))
+
+measures <- c(users        = vcount(g),
+              friendships  = ecount(g),
+              components   = components(g)$no,
+              density      = edge_density(g),
+              diameter     = diameter(g),
+              clustering   = transitivity(g),
+              clustering_random_network = transitivity(g_random),
+              degree_centralization     = centr_degree(g)$centralization,
+              communities  = length(lv),
+              modularity   = modularity(lv))
+round(measures, 5)
+```
+
+```{r library-correlation}
+n_games <- V(g)$n_games
+lib_cor <- cor(log(c(n_games[el[, 1]], n_games[el[, 2]])),
+               log(c(n_games[el[, 2]], n_games[el[, 1]])))
+lib_cor
+```
+
+**Interpretation:**
+
+Using Jaccard similarity, we compare game ownership between Steam users that are friends and measure the number of games that users have in common relative to the total
+amount of unique games each user owns. Then the average similarity for both groups is calculated. Then the extent to how many times more similar friends are to each other compared to randomly connected users is determined. If friends have a higher average similarity, it would suggest that shared gaming interests are directly correlated with friendship connections on Steam.
+
+## RQ1: Do friends own similar games?
+
+For each pair of users we measure the Jaccard similarity of their libraries: games both own ÷ games either owns (0 = nothing in common, 1 = identical). We compare the real friendships with the friendships in the rewired network from RQ2. Each user keeps the same number of friends there, but the friends are random, so the rewired pairs show how similar libraries would be if friendship had nothing to do with games.
+
+```{r similarity}
+library_of <- split(ownership$game_id, ownership$user_id)   # each users list of games
+n_lib <- users$n_games
+names(n_lib) <- users$user_id
+
+jaccard <- function(pairs) {
+  shared <- mapply(function(a, b) length(intersect(a, b)),
+                   library_of[pairs[, 1]], library_of[pairs[, 2]])
+  shared / (n_lib[pairs[, 1]] + n_lib[pairs[, 2]] - shared)
+}
+
+sim <- data.frame(type    = rep(c("Friends", "Random (rewired)"), each = ecount(g)),
+                  jaccard = c(jaccard(ends(g, E(g))), jaccard(ends(g_random, E(g_random)))))
+sim <- sim[!is.na(sim$jaccard), ]
+
+mean_friends <- mean(sim$jaccard[sim$type == "Friends"])
+mean_random  <- mean(sim$jaccard[sim$type == "Random (rewired)"])
+c(friends = mean_friends, random = mean_random, ratio = mean_friends / mean_random)
+```
+
+```{r plot-similarity, fig.height = 5.5}
+boxplot(jaccard ~ type, data = sim, outline = FALSE, col = c("steelblue", "grey80"),
+        xlab = "", ylab = "Jaccard similarity of game libraries",
+        main = "Plot 5: Friends' game libraries overlap more than random pairs'")
+```
+
+```{r similarity-test}
+test <- wilcox.test(jaccard ~ type, data = sim, alternative = "greater") # This is a mann whitney u test
+test
+```
+**Interpretation.** On average, friends' libraries overlap by 0.106, compared with 0.074 for random pairs. That means friends are about 1.4 times as similar as random users. In the boxplot you can see the whole box for friends sits higher than the random pairs.The Wilcoxon test checks whether friends' similarity is actually higher than random pairs' (p <0.0001). One thing to keep in mind is that with 36059 pairs, even a small difference will come out significant, so the size of the gap matters more than the p-value. The test also treats every pair as independent, which isn't fully true in a network, since the same user shows up in several pairs.
+
+**Alternative explanations.** Seeing that friends are similar doesn't tell us why they're similar. We came up with three possible reasons:
+
+* **Selection (homophily)**: people make friends with others they meet in a game, so the shared game comes first.
+
+* **Influence**: friends recommend games to each other or buy one to play together, so the friendship comes first.
+
+* **Shared background**: friends often share a country, age group or school, and each of these can affect what games people play on its own.
+
+Since the data is a single snapshot with no dates, we can't tell which of these is happening. Library size also plays a part: people with big libraries tend to be friends with other people with big libraries (correlation r round(lib_cor, 2)), and two big libraries are more likely to overlap just by chance.
+
+## RQ3: Which games bring different communities together?
+
+For this question we look at the friendships among the 12 largest communities (C1–C8 in Plot 2) and split them into two groups. Within-community ties are friendships where both friends are in the same community, and cross-community ties are friendships between two different communities. For each game, we then find the share of each kind of friendship where both friends own it. Explaining this easily: if a game is shared about as often across communities as within them, it acts as a bridge between groups. If a game is mostly shared inside one community, we call it community defining.
+
+```{r bridges}
+big8 <- paste0("C", 1:8)
+in8  <- comm_a %in% big8 & comm_b %in% big8
+pairs_all    <- ends(g, E(g))
+cross_pairs  <- pairs_all[in8 & comm_a != comm_b, ]
+within_pairs <- pairs_all[in8 & comm_a == comm_b, ]
+c(cross = nrow(cross_pairs), within = nrow(within_pairs))
+
+# All games shared by each pair, counted per game
+shared_games <- function(pairs) unlist(mapply(intersect, library_of[pairs[, 1]], library_of[pairs[, 2]]))
+cross_share  <- table(shared_games(cross_pairs)) / nrow(cross_pairs)
+within_share <- table(shared_games(within_pairs)) / nrow(within_pairs)
+
+owner_count <- table(ownership$game_id)
+ids <- names(owner_count[owner_count >= 200])
+bridge <- data.frame(game   = games$name[match(ids, games$game_id)],
+                     owners = as.numeric(owner_count[ids]),
+                     cross  = as.numeric(cross_share[ids]),
+                     within = as.numeric(within_share[ids]))
+bridge$cross[is.na(bridge$cross)]   <- 0
+bridge$within[is.na(bridge$within)] <- 0
+bridge$ratio <- round(bridge$cross / bridge$within, 2)
+
+head(bridge[order(bridge$cross, decreasing = TRUE), ], 10)
+```
+
+```{r plot-bridges, fig.height = 7}
+top_cross <- order(bridge$cross, decreasing = TRUE)      # most shared across communities first
+bridges   <- which(bridge$cross >= 0.2)
+bridges   <- head(bridges[order(bridge$ratio[bridges], decreasing = TRUE)], 4)  # highest ratio
+defining  <- which(bridge$within >= 0.10 & bridge$ratio < 0.8)   # clearly below the line
+defining  <- head(defining[order(bridge$ratio[defining])], 2)    # lowest ratio
+labeled   <- c(top_cross[1], bridges, defining)
+
+plot(bridge$within, bridge$cross, pch = 19, col = "grey", xlim = c(0, 1), ylim = c(0, 1),
+     xlab = "Within-community friendships where both own the game",
+     ylab = "Cross-community friendships where both own the game",
+     main = "Bridge games vs. community-defining games")
+abline(0, 1, lty = 2, col = "grey40")
+
+# Highlight the labeled games by type, then add their names
+type_col <- c(rep("firebrick", 1), rep("steelblue", length(bridges)), rep("darkorange", length(defining)))
+points(bridge$within[labeled], bridge$cross[labeled], pch = 19, cex = 1.5, col = type_col)
+text(bridge$within[labeled], bridge$cross[labeled], labels = bridge$game[labeled],
+     pos = ifelse(bridge$within[labeled] > 0.8, 2, 4), cex = 0.8, col = type_col, font = 2)
+```
+
+**Interpretation.** Each point is a game with at least 200 owners. Labeled games are colored by type: red is the game shared most across communities, blue marks bridge games and orange marks community-defining games. The dashed line marks games shared equally often across and within communities. Points near or above it are bridge games; points far below it are community-defining. The game shared most often across community lines is **Counter-Strike 2** , owned by both friends of cross-community friendships. That's mostly because nearly every user owns it. Games far below the line, such as **Business Tour - Board Game with Online Multiplayer**, are shared mainly inside one community and may be part of what holds that group together. Popular games have high shares partly because they are popular, which is why the ratio (cross ÷ within) matters more than the raw counts. Only 422 friendships cross between the 12 largest communities, so the cross-community shares rest on fairly few ties. Also, owning the same game doesn't prove two friends played it together.
+
+## Centrality in the game network
+
+
+```{r game-centrality}
+central <- data.frame(game        = V(gp)$label, row.names = NULL,
+                      degree      = degree(gp),
+                      betweenness = round(betweenness(gp), 1),
+                      pagerank    = round(page_rank(gp)$vector, 3))
+head(central[order(central$betweenness, decreasing = TRUE), ], 10)
+```
+
+**Interpretation.** Games with high betweenness connect otherwise separate clusters of games, so their owners are plausible "crossover" players between taste groups. Where these games also appear near the dashed line in Plot 6, the game-based and friendship-based views agree that they act as bridges. 
+
+# Conclusion
+
+The main takeaway we want readers to get from this is a better understanding of how shared gaming interests are correlated to the friendships and online communities users are a part of on Steam. Our analysis shows that friends tend to own similar games and that certain games can help connect different gaming communities, while others are more specific to certain groups. We also hope to show how network analysis can be used to identify patterns in social relationships that may not be obvious at first, while understanding that shared gaming interests do not necessarily determine how friendships are formed.
+
+## Limitations
+
+* **Snowball sampling** over-represents well-connected users and makes the network look more connected than Steam as a whole.
+* **Public profiles only.** Users with private profiles or libraries are missing.
+* **Truncated friendships.** We kept only ties where both users were sampled, so degrees are lower bounds.
+* **Ownership is not play.** Free weekends, free to play games, and other bundled options making games more accessible but that does not mean the game is played together. 
+* **Non-independent pairs.** The similarity test treats pairs as independent, so its p-value is optimistic.
+
+## Future work
+
+* Repeat the analysis on the other snowballs and compare the results.
+* Use a more updated dataset, as many popular games have come out since 2024 on Steam.
+* Add **playtime** to see whether friends play the same games, this could be a deeper analysis. 
+
+# References {-}
+
+* Steam Game Recommender team (2024). *data_files_public* Steam Game Ownership and User Friendships Dataset. Hugging Face. <https://huggingface.co/datasets/steamgamerecommender/data_files_public>
+* Ferrare, J. J. *Analyzing and Visualizing Networks in R*. <https://jjferrare.github.io/analyzing-networks/>
