@@ -1,0 +1,124 @@
+---
+title: "Steam Network Project: Data Cleaning"
+author:
+  - "Taiko Ibuki"
+  - "Dylan Lim"
+output: html_document
+---
+
+Data source: [Steam Game Recommender](https://huggingface.co/datasets/steamgamerecommender/data_files_public).
+
+# Setup
+Import raw Steam data, and prepare users, friendship, and game ownership datasets for cleaning.
+
+```{r setup}
+library(igraph)
+min_game_owners <- 5
+
+users <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/0/users.csv", header = TRUE, as.is = TRUE,
+                  colClasses = "character")[, 1, drop = FALSE]
+friends <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/0/friends.csv", header = TRUE, as.is = TRUE,
+                    colClasses = "character")[, 1:2]
+owns <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/0/users_games.csv", header = TRUE, as.is = TRUE,
+                 colClasses = "character")[, c(1, 2, 4)]
+head(users)
+head(friends)
+head(owns)
+
+names(users) <- "user_id"
+names(friends) <- c("a", "b")
+names(owns) <- c("user_id", "game_id", "minutes")
+users <- unique(users)
+owns$minutes <- as.numeric(owns$minutes)
+```
+
+# Games
+Reformat how games are laid out in the dataset by combining each factor of a game into one whole line for a game.
+```{r games}
+games0 <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/0/games.csv", as.is = TRUE, colClasses = "character")
+games1 <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/20000/games.csv", as.is = TRUE, colClasses = "character")
+games2 <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/39935/games.csv", as.is = TRUE, colClasses = "character")
+games3 <- read.csv("C:/Users/dylan/Documents/B DATA 411/Final Project/data/raw/59526/games.csv", as.is = TRUE, colClasses = "character")
+games <- rbind(games0[, c("id", "name", "genres")],
+               games1[, c("id", "name", "genres")],
+               games2[, c("id", "name", "genres")],
+               games3[, c("id", "name", "genres")])
+names(games) <- c("game_id", "name", "genres")
+```
+
+# Clean friendships
+Creates an undirected friendship network, with self-loops, invalid connections, and duplicate edges omitted.
+
+```{r friendships}
+friends <- friends[friends$a %in% users$user_id &
+                   friends$b %in% users$user_id, ]
+friend_graph <- graph_from_data_frame(d = friends, vertices = users, directed = FALSE)
+friend_graph <- simplify(friend_graph, remove.multiple = TRUE, remove.loops = TRUE)
+friendships <- data.frame(ends(friend_graph, es = E(friend_graph), names = TRUE))
+names(friendships) <- c("user_a", "user_b")
+```
+
+# Clean ownership
+Filters out invalid and duplicate ownership records, keeps games that are owned by at least 5 users, and converts playtime from minutes to hours.
+
+```{r ownership}
+ownership <- owns[owns$user_id %in% users$user_id, ]
+ownership <- ownership[!duplicated(ownership[, c("user_id", "game_id")]), ]
+game_counts <- table(ownership$game_id)
+keep_games <- names(game_counts[game_counts >= min_game_owners])
+ownership <- ownership[ownership$game_id %in% keep_games, ]
+ownership$minutes[is.na(ownership$minutes)] <- 0
+ownership$hours <- round(ownership$minutes / 60, 2)
+```
+
+# Clean game attributes
+Removes duplicate games, sorts the games into more general genres, and keeps the games included in the cleaned ownership dataset.
+
+```{r game-attributes}
+games_clean <- games[!duplicated(games$game_id), ]
+games_clean$genre <- gsub("[^A-Za-z, -]", "", games_clean$genres)
+games_clean$genre <- sub(",.*", "", games_clean$genre)
+games_clean$genre <- trimws(games_clean$genre)
+games_clean$genre[is.na(games_clean$genre) | games_clean$genre == ""] <- "Unknown"
+games_clean <- games_clean[games_clean$game_id %in% ownership$game_id,
+                           c("game_id", "name", "genre")]
+```
+
+# Summarize users
+Finds out users' number of friends, number of games owned, and total playtime across their games.
+
+```{r user-summary}
+users_clean <- users
+users_clean$n_friends <- degree(friend_graph)
+users_clean$n_games <- as.numeric(table(factor(ownership$user_id,
+                                               levels = users$user_id)))
+users_clean$total_hours <- 0
+if (nrow(ownership) > 0) {
+  hours_by_user <- rowsum(ownership$hours, ownership$user_id)
+  users_clean$total_hours[match(rownames(hours_by_user), users$user_id)] <- hours_by_user[, 1]
+}
+head(users_clean)
+```
+
+# Inspect and save
+Lays out the games data into a table for viewing.
+
+```{r inspect}
+head(friendships)
+head(ownership)
+head(games_clean)
+nrow(users_clean)
+nrow(friendships)
+nrow(ownership)
+nrow(games_clean)
+```
+
+# Save
+Save cleaned datasets into csv files.
+
+```{r save}
+write.csv(users_clean, "C:/Users/dylan/Documents/B DATA 411/Final Project/data/clean/users.csv", row.names = FALSE)
+write.csv(friendships, "C:/Users/dylan/Documents/B DATA 411/Final Project/data/clean/friendships.csv", row.names = FALSE)
+write.csv(ownership, "C:/Users/dylan/Documents/B DATA 411/Final Project/data/clean/ownership.csv", row.names = FALSE)
+write.csv(games_clean, "C:/Users/dylan/Documents/B DATA 411/Final Project/data/clean/games.csv", row.names = FALSE)
+```
